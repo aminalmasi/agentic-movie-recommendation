@@ -1,0 +1,55 @@
+name: film-stats
+
+# Crowd averages for the LLM evaluation's test films. Runs here, never on the
+# university network.
+
+on:
+  workflow_dispatch:
+    inputs:
+      slugs_b64:
+        description: 'gzip+base64 of the slug list'
+        required: true
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet curl_cffi
+      - name: Refuse to run on a university IP
+        run: |
+          python - <<'PY'
+          from curl_cffi import requests as r
+          d = r.Session(impersonate="chrome", timeout=30).get("https://ipinfo.io/json").json()
+          print("exit:", d.get("ip"), d.get("org"))
+          assert d.get("ip") != "147.162.22.60" and "GARR" not in (d.get("org") or "")
+          PY
+      - name: Unpack slugs
+        env:
+          SLUGS_B64: ${{ inputs.slugs_b64 }}
+        run: |
+          mkdir -p data/llm2
+          python -c "
+          import base64,gzip,json,os
+          slugs=json.loads(gzip.decompress(base64.b64decode(os.environ['SLUGS_B64'])))
+          json.dump({'test':slugs}, open('data/llm2/all.meta.json','w'))
+          print('films:',len(slugs))
+          "
+      - name: Fetch histograms
+        env:
+          LB_MIN_INTERVAL_S: '2.0'
+          LB_JITTER_S: '1.0'
+        run: |
+          python scripts/fetch_film_stats.py --metadir data/llm2 \
+            --shard ${{ matrix.shard }} --shards 8 --out data/film_stats_${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: filmstats-${{ matrix.shard }}
+          path: data/film_stats_*.json
