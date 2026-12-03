@@ -1,9 +1,9 @@
 name: probe-iran
 
-# One small, polite check: does a GitHub runner still reach the Letterboxd pages
-# an Iranian-user crawl would need? Five Letterboxd requests, 6-9 s apart,
-# stop at the first challenge or error. This repo is public, so the log
-# prints counts and status codes only -- never a username or display name.
+# Small, polite checks of which Letterboxd pages a GitHub runner is served.
+# Three requests, 6-9 s apart, on the repo owner's own public profile. No proxy,
+# no challenge solving. Results go to run annotations (::notice::) so they can
+# be read through the API; the log never prints anyone else's username.
 
 on:
   workflow_dispatch:
@@ -18,59 +18,28 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install --quiet curl_cffi
 
-      - name: Probe (direct, no proxy, no challenge solving)
+      - name: Does pagination get challenged from a runner?
         run: |
           python - <<'PY'
-          import random, re, sys, time, datetime as dt
+          import random, sys, time
           sys.path.insert(0, '.')
           from curl_cffi import requests as r
           from lbfetch.fetch import HEADERS
-          from lbfetch.parse import parse_people_page, parse_diary_rss, parse_films_page
-
+          from lbfetch.parse import parse_films_page, parse_people_page
           s = r.Session(impersonate="chrome", headers=HEADERS, timeout=45)
           try:
               ip = s.get("https://ipinfo.io/json").json()
-              print(f"exit: {ip.get('org')} | {ip.get('country')}")
+              print(f"::notice::exit {ip.get('org')} {ip.get('country')}")
           except Exception as e:
-              print(f"exit lookup failed: {type(e).__name__}")
-
-          PERSIAN = re.compile(r"[؀-ۿ]")
-          CHALLENGE = ("Just a moment", "cf-chl", "Attention Required", "Sorry, you have been blocked")
-
-          def get(label, url):
+              print(f"::notice::exit lookup failed {type(e).__name__}")
+          for name, url, parse in [
+              ("films p1", "https://letterboxd.com/amindoalamas/films/", parse_films_page),
+              ("films p2", "https://letterboxd.com/amindoalamas/films/page/2/", parse_films_page),
+              ("following p2", "https://letterboxd.com/amindoalamas/following/page/2/", parse_people_page)]:
               time.sleep(random.uniform(6, 9))
               resp = s.get(url)
-              chal = [m for m in CHALLENGE if m in resp.text]
-              print(f"{label:22s} {resp.status_code}  {len(resp.content)/1024:7.1f} KB  challenge={bool(chal)}")
-              if resp.status_code != 200 or chal:
-                  print("STOP: not a clean 200 -- Letterboxd/Cloudflare said no; ending the probe here.")
-                  sys.exit(0)
-              return resp.text
-
-          pick = None
-          for slug in ("deportees", "the-guidance-patrol-2"):
-              html = get(f"members {slug[:14]}", f"https://letterboxd.com/film/{slug}/members/")
-              ppl = parse_people_page(html)
-              pages = max([int(x) for x in re.findall(r"/members/page/(\d+)/", html)] or [1])
-              nf = [p.n_films for p in ppl if p.n_films is not None]
-              print(f"   people={len(ppl)} persian_display_names={sum(bool(PERSIAN.search(p.display_name or '')) for p in ppl)}"
-                    f" with_films_count={len(nf)} films>=50={sum(n >= 50 for n in nf)} last_page={pages}")
-              if pick is None:
-                  cands = [p for p in ppl if (p.n_films or 0) >= 50]
-                  pick = cands[len(cands) // 2].username if cands else None
-
-          if not pick:
-              print("no candidate with >=50 films on page 1; stopping"); sys.exit(0)
-
-          feed = parse_diary_rss(get("one user's rss", f"https://letterboxd.com/{pick}/rss/"), pick)
-          dates = sorted(e.watched_date for e in feed.entries if e.watched_date)
-          recent = bool(dates) and dt.date.fromisoformat(dates[-1][:10]) >= dt.date.today() - dt.timedelta(days=90)
-          print(f"   rss entries={len(feed.entries)} rated={sum(e.rating is not None for e in feed.entries)} active_last_90d={recent}")
-
-          films = parse_films_page(get("one user's films p1", f"https://letterboxd.com/{pick}/films/"))
-          print(f"   films parsed={len(films)} with_rating={sum(f.rating is not None for f in films)}")
-
-          fol = parse_people_page(get("one user's following", f"https://letterboxd.com/{pick}/following/"))
-          print(f"   following parsed={len(fol)} persian_display_names={sum(bool(PERSIAN.search(p.display_name or '')) for p in fol)}")
-          print("RESULT: all five Letterboxd requests returned clean 200s")
+              chal = resp.headers.get("cf-mitigated") == "challenge" or "Just a moment" in resp.text
+              print(f"::notice::{name} status={resp.status_code} challenge={chal} parsed={len(parse(resp.text))}")
+              if resp.status_code == 429:
+                  break
           PY
